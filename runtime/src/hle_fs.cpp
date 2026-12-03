@@ -73,6 +73,7 @@ struct File {
     std::string path;
     const nxi::GameImage::Entry* entry = nullptr;  // a RomFS file of the game image (f is null)
     const std::string* virt = nullptr;             // an in-memory virtual file (add_virtual_file; f is null)
+    bool is_all_useu = false;
     File(FILE* file, std::string p) : f(file), path(std::move(p)) {}
     File(const nxi::GameImage::Entry* e, std::string p) : f(nullptr), path(std::move(p)), entry(e) {}
     File(const std::string* v, std::string p) : f(nullptr), path(std::move(p)), virt(v) {}
@@ -469,6 +470,582 @@ void GetEntryType(CPU& c) {  // (DirectoryEntryType* out, path)
     c.x[0] = kOk;
 }
 
+
+// ---- CPK Patch Overlay + Auto Font Converter (PATCH1.CPK -> ALL_USEU.CPK) ----
+constexpr uint64_t kCpkVirtualBase = 0x1000000000ULL;  // 64 GiB offset for PATCH1.CPK
+constexpr uint64_t kCpkFontBase    = 0x2000000000ULL;  // 128 GiB offset for FONT0_AR.FNT
+
+inline uint16_t cpk_be16(const uint8_t* p) { return (uint16_t(p[0]) << 8) | p[1]; }
+inline uint32_t cpk_be32(const uint8_t* p) { return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3]; }
+inline uint64_t cpk_be64(const uint8_t* p) { return (uint64_t(cpk_be32(p)) << 32) | cpk_be32(p + 4); }
+inline uint16_t cpk_le16(const uint8_t* p) { return uint16_t(p[0]) | (uint16_t(p[1]) << 8); }
+inline uint32_t cpk_le32(const uint8_t* p) {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+inline uint64_t cpk_le64(const uint8_t* p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= uint64_t(p[i]) << (8 * i);
+    return v;
+}
+inline void cpk_put_be32(uint8_t* p, uint32_t v) {
+    p[0] = uint8_t(v >> 24); p[1] = uint8_t(v >> 16); p[2] = uint8_t(v >> 8); p[3] = uint8_t(v);
+}
+inline void cpk_put_be64(uint8_t* p, uint64_t v) {
+    cpk_put_be32(p, uint32_t(v >> 32)); cpk_put_be32(p + 4, uint32_t(v));
+}
+inline void cpk_put_le32(uint8_t* p, uint32_t v) {
+    p[0] = uint8_t(v); p[1] = uint8_t(v >> 8); p[2] = uint8_t(v >> 16); p[3] = uint8_t(v >> 24);
+}
+
+bool cpk_xor_utf(std::vector<uint8_t>& d) {
+    if (d.size() < 0x20) return false;
+    if (std::memcmp(d.data(), "@UTF", 4) == 0) return false;
+    uint32_t m = 0x655F;
+    for (uint8_t& b : d) { b ^= uint8_t(m); m = (m * 0x4115u) & 0xFFFFFFFFu; }
+    return true;
+}
+
+std::string cpk_lower(std::string s) {
+    for (char& c : s) {
+        if (c == '\\') c = '/';
+        else c = char(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+bool cpk_is_safe_text(const std::string& k) {
+    auto ends_with = [&](const char* suf) {
+        size_t n = std::strlen(suf);
+        return k.size() >= n && k.compare(k.size() - n, n, suf) == 0;
+    };
+    return ends_with(".bmd") || ends_with(".bf") || ends_with(".pak") || ends_with(".pac") || ends_with(".msg");
+}
+
+std::vector<uint8_t> cpk_crilayla(const std::vector<uint8_t>& src) {
+    if (src.size() < 0x10 || std::memcmp(src.data(), "CRILAYLA", 8) != 0) return src;
+    uint32_t usize = cpk_le32(src.data() + 8);
+    uint32_t hoff = cpk_le32(src.data() + 12);
+    if (0x10ULL + hoff + 0x100 > src.size() || usize > 64u * 1024u * 1024u) return {};
+    std::vector<uint8_t> out(static_cast<size_t>(usize) + 0x100);
+    std::memcpy(out.data(), src.data() + 0x10 + hoff, 0x100);
+
+    int64_t pos = static_cast<int64_t>(src.size()) - 0x100 - 1;
+    uint32_t bits = 0;
+    int nbits = 0;
+    auto get = [&](int n) -> uint32_t {
+        uint32_t v = 0;
+        while (n > 0) {
+            if (nbits == 0) {
+                bits = (pos >= 0) ? src[static_cast<size_t>(pos--)] : 0;
+                nbits = 8;
+            }
+            int take = std::min(n, nbits);
+            v = (v << take) | ((bits >> (nbits - take)) & ((1u << take) - 1u));
+            nbits -= take;
+            n -= take;
+        }
+        return v;
+    };
+
+    int64_t w = static_cast<int64_t>(usize) + 0x100 - 1;
+    while (w >= 0x100) {
+        if (get(1)) {
+            int64_t back = static_cast<int64_t>(get(13)) + 3;
+            uint32_t length = 3;
+            const int lbs[4] = {2, 3, 5, 8};
+            bool full = true;
+            for (int lb : lbs) {
+                uint32_t v = get(lb);
+                length += v;
+                if (v != ((1u << lb) - 1u)) { full = false; break; }
+            }
+            if (full) {
+                while (true) {
+                    uint32_t v = get(8);
+                    length += v;
+                    if (v != 0xFF) break;
+                }
+            }
+            for (uint32_t k = 0; k < length && w >= 0x100; ++k) {
+                out[static_cast<size_t>(w)] = out[static_cast<size_t>(w + back)];
+                --w;
+            }
+        } else {
+            out[static_cast<size_t>(w--)] = static_cast<uint8_t>(get(8));
+        }
+    }
+    return out;
+}
+
+bool cpk_build_sw_font(const std::vector<uint8_t>& pc_raw, const std::vector<uint8_t>& sw_raw, std::vector<uint8_t>& out_fnt) {
+    std::vector<uint8_t> pc = cpk_crilayla(pc_raw);
+    std::vector<uint8_t> sw = cpk_crilayla(sw_raw);
+    constexpr size_t kBase = 0x6BB0;
+    if (pc.size() <= kBase + 0x20 || sw.size() <= kBase + 0x20) return false;
+
+    uint16_t pc_glyphs = cpk_le16(pc.data() + 0x0E);
+    uint16_t pc_w = cpk_le16(pc.data() + 0x10);
+    uint16_t sw_glyphs = cpk_le16(sw.data() + 0x0E);
+    uint16_t sw_w = cpk_le16(sw.data() + 0x10);
+
+    if (pc_w == sw_w && pc.size() <= sw.size()) {
+        out_fnt = std::move(pc);
+        return true;
+    }
+    if (pc_glyphs != sw_glyphs || pc_w != 96 || sw_w != 48) return false;
+
+    uint32_t pc_dict_sz = cpk_le32(pc.data() + kBase + 4);
+    uint32_t pc_pos_sz  = cpk_le32(pc.data() + kBase + 24);
+    size_t pc_dict_off = kBase + 0x20;
+    size_t pc_pos_off  = pc_dict_off + pc_dict_sz;
+    size_t pc_data_off = pc_pos_off + pc_pos_sz;
+    if (pc_data_off >= pc.size()) return false;
+
+    uint16_t pc_total = cpk_le16(pc.data() + pc_dict_off);
+    uint16_t pc_root  = cpk_le16(pc.data() + pc_dict_off + 2);
+    struct HNode { uint16_t id, l, r; };
+    std::vector<HNode> pc_nodes(pc_total);
+    for (uint16_t i = 0; i < pc_total; ++i) {
+        size_t o = pc_dict_off + 6 + size_t(i) * 6;
+        pc_nodes[i] = {cpk_le16(pc.data() + o), cpk_le16(pc.data() + o + 2), cpk_le16(pc.data() + o + 4)};
+    }
+
+    uint32_t sw_dict_sz = cpk_le32(sw.data() + kBase + 4);
+    uint32_t sw_pos_cnt = cpk_le32(sw.data() + kBase + 20);
+    uint32_t sw_pos_sz  = cpk_le32(sw.data() + kBase + 24);
+    size_t sw_dict_off = kBase + 0x20;
+    if (sw_dict_off + sw_dict_sz >= sw.size()) return false;
+
+    uint16_t sw_total = cpk_le16(sw.data() + sw_dict_off);
+    uint16_t sw_root  = cpk_le16(sw.data() + sw_dict_off + 2);
+    std::vector<HNode> sw_nodes(sw_total);
+    for (uint16_t i = 0; i < sw_total; ++i) {
+        size_t o = sw_dict_off + 6 + size_t(i) * 6;
+        sw_nodes[i] = {cpk_le16(sw.data() + o), cpk_le16(sw.data() + o + 2), cpk_le16(sw.data() + o + 4)};
+    }
+
+    std::vector<std::vector<uint8_t>> sw_codes(256);
+    auto walk = [&](auto& self, uint16_t node_1b, std::vector<uint8_t>& path) -> void {
+        if (node_1b == 0 || node_1b > sw_total) return;
+        const HNode& nd = sw_nodes[node_1b - 1];
+        if (nd.l == 0) {
+            if (nd.r < 256) sw_codes[nd.r] = path;
+            return;
+        }
+        path.push_back(0); self(self, nd.l, path); path.pop_back();
+        path.push_back(1); self(self, nd.r, path); path.pop_back();
+    };
+    std::vector<uint8_t> tmp_path;
+    walk(walk, sw_root + 1, tmp_path);
+
+    std::vector<uint8_t> glyphs48(static_cast<size_t>(pc_glyphs) * 2304);
+    std::vector<uint8_t> buf96(9216);
+    for (uint16_t g = 0; g < pc_glyphs; ++g) {
+        uint32_t bp = cpk_le32(pc.data() + pc_pos_off + size_t(g) * 4);
+        for (size_t i = 0; i < 9216; ++i) {
+            uint16_t cur = pc_root + 1;
+            while (cur >= 1 && cur <= pc_total) {
+                const HNode& nd = pc_nodes[cur - 1];
+                if (nd.l == 0) { buf96[i] = static_cast<uint8_t>(nd.r); break; }
+                size_t bi = pc_data_off + (bp >> 3);
+                uint8_t bit = (bi < pc.size()) ? ((pc[bi] >> (bp & 7)) & 1u) : 0;
+                ++bp;
+                cur = bit ? nd.r : nd.l;
+            }
+        }
+        uint8_t* dst = glyphs48.data() + size_t(g) * 2304;
+        for (size_t y = 0; y < 48; ++y) {
+            size_t r0 = (y * 2) * 96, r1 = r0 + 96;
+            for (size_t x = 0; x < 48; ++x) {
+                size_t sx = x * 2;
+                dst[y * 48 + x] = static_cast<uint8_t>(
+                    (uint32_t(buf96[r0 + sx]) + buf96[r0 + sx + 1] + buf96[r1 + sx] + buf96[r1 + sx + 1]) >> 2);
+            }
+        }
+    }
+
+    auto encode_lut = [&](const uint8_t lut[256], std::vector<uint8_t>& out_bits, std::vector<uint32_t>& pos_entries) {
+        out_bits.clear();
+        out_bits.reserve(2 * 1024 * 1024);
+        pos_entries.assign(sw_pos_cnt, 0);
+        uint8_t cur_byte = 0;
+        int cur_bit = 0;
+        for (uint16_t g = 0; g < pc_glyphs; ++g) {
+            pos_entries[g] = static_cast<uint32_t>(out_bits.size() * 8 + cur_bit);
+            const uint8_t* gptr = glyphs48.data() + size_t(g) * 2304;
+            for (size_t i = 0; i < 2304; ++i) {
+                const auto& code = sw_codes[lut[gptr[i]]];
+                for (uint8_t bit : code) {
+                    if (bit) cur_byte |= static_cast<uint8_t>(1u << cur_bit);
+                    if (++cur_bit == 8) {
+                        out_bits.push_back(cur_byte);
+                        cur_byte = 0;
+                        cur_bit = 0;
+                    }
+                }
+            }
+        }
+        pos_entries[pc_glyphs] = static_cast<uint32_t>(out_bits.size() * 8 + cur_bit);
+        if (cur_bit > 0) out_bits.push_back(cur_byte);
+    };
+
+    uint8_t lut5[256], lut3[256], lut2[256];
+    for (int x = 0; x < 256; ++x) {
+        lut5[x] = (x < 32) ? 1 : (x < 96) ? 64 : (x < 160) ? 128 : (x < 216) ? 191 : 255;
+        lut3[x] = (x < 48) ? 1 : (x < 180) ? 128 : 255;
+        lut2[x] = (x < 96) ? 1 : 255;
+    }
+
+    std::vector<uint8_t> out_bits;
+    std::vector<uint32_t> pos_entries;
+    const uint8_t* luts[3] = {lut5, lut3, lut2};
+    for (const uint8_t* lut : luts) {
+        encode_lut(lut, out_bits, pos_entries);
+        size_t est = kBase + 0x20 + sw_dict_sz + sw_pos_sz + out_bits.size();
+        if (est <= sw.size()) break;
+    }
+
+    size_t total_sz = kBase + 0x20 + sw_dict_sz + sw_pos_sz + out_bits.size();
+    out_fnt.resize(total_sz);
+    std::memcpy(out_fnt.data(), sw.data(), kBase);
+    for (size_t i = 0x0424; i < 0x0424 + size_t(pc_glyphs) * 2; ++i) {
+        int v = (int(pc[i]) + 1) / 2;
+        out_fnt[i] = static_cast<uint8_t>(std::min(48, std::max(0, v)));
+    }
+    uint8_t* sh = out_fnt.data() + kBase;
+    cpk_put_le32(sh + 0,  0x20);
+    cpk_put_le32(sh + 4,  sw_dict_sz);
+    cpk_put_le32(sh + 8,  static_cast<uint32_t>(out_bits.size()));
+    cpk_put_le32(sh + 12, pos_entries[pc_glyphs]);
+    cpk_put_le32(sh + 16, 48 * 48);
+    cpk_put_le32(sh + 20, sw_pos_cnt);
+    cpk_put_le32(sh + 24, sw_pos_sz);
+    cpk_put_le32(sh + 28, uint32_t(pc_glyphs) * 48u * 48u);
+
+    std::memcpy(out_fnt.data() + kBase + 0x20, sw.data() + sw_dict_off, sw_dict_sz);
+    size_t out_pos_off = kBase + 0x20 + sw_dict_sz;
+    for (uint32_t i = 0; i < sw_pos_cnt; ++i) {
+        cpk_put_le32(out_fnt.data() + out_pos_off + size_t(i) * 4, pos_entries[i]);
+    }
+    std::memcpy(out_fnt.data() + out_pos_off + sw_pos_sz, out_bits.data(), out_bits.size());
+
+    uint32_t sw_delta = static_cast<uint32_t>(sw.size()) - cpk_le32(sw.data() + 4);
+    cpk_put_le32(out_fnt.data() + 4, (total_sz > sw_delta) ? static_cast<uint32_t>(total_sz - sw_delta) : 0);
+    return true;
+}
+
+struct CpkPatchEntry {
+    uint64_t disk_offset;
+    uint32_t file_size;
+    uint32_t extract_size;
+};
+
+struct CpkOverlay {
+    bool initialized = false;
+    bool active = false;
+    FILE* patch_fp = nullptr;
+    uint64_t patch_file_size = 0;
+    FILE* font_fp = nullptr;
+    uint64_t font_file_size = 0;
+    uint64_t toc_utf_off = 0;
+    std::vector<uint8_t> patched_toc;
+};
+CpkOverlay g_cpk_overlay;
+
+template <typename ReadFn>
+bool cpk_read_header_info(ReadFn&& rd, uint64_t& toc_off, uint64_t& toc_size, uint64_t& content_off) {
+    uint8_t h[16];
+    if (rd(0, h, 16) != 16 || std::memcmp(h, "CPK ", 4) != 0) return false;
+    uint64_t utf_sz = cpk_le64(h + 8);
+    if (utf_sz < 0x20 || utf_sz > 4 * 1024 * 1024) return false;
+    std::vector<uint8_t> d(static_cast<size_t>(utf_sz));
+    if (rd(16, d.data(), utf_sz) != utf_sz) return false;
+    cpk_xor_utf(d);
+    if (std::memcmp(d.data(), "@UTF", 4) != 0) return false;
+
+    const uint8_t* p = d.data();
+    uint32_t rows_off = 8 + cpk_be16(p + 10);
+    uint32_t strings_off = 8 + cpk_be32(p + 12);
+    uint16_t ncols = cpk_be16(p + 24);
+    uint16_t row_len = cpk_be16(p + 26);
+    uint32_t nrows = cpk_be32(p + 28);
+    if (nrows == 0 || rows_off + row_len > d.size()) return false;
+
+    auto cstr = [&](uint32_t o) -> std::string {
+        size_t pos = strings_off + o;
+        if (pos >= d.size()) return {};
+        size_t n = 0;
+        while (pos + n < d.size() && p[pos + n] != 0) ++n;
+        return std::string(reinterpret_cast<const char*>(p + pos), n);
+    };
+    auto val_sz = [](uint8_t t) -> uint32_t {
+        switch (t) {
+            case 0: case 1: return 1;
+            case 2: case 3: return 2;
+            case 4: case 5: case 8: case 10: return 4;
+            case 6: case 7: case 9: case 11: return 8;
+            default: return 0;
+        }
+    };
+    auto read_u64 = [&](uint8_t t, size_t off) -> uint64_t {
+        if (t == 6 || t == 7) return cpk_be64(p + off);
+        if (t == 4 || t == 5) return cpk_be32(p + off);
+        if (t == 2 || t == 3) return cpk_be16(p + off);
+        if (t == 0 || t == 1) return p[off];
+        return 0;
+    };
+
+    toc_off = toc_size = content_off = 0;
+    size_t col_pos = 0x20;
+    size_t rpos = rows_off;
+    for (uint16_t i = 0; i < ncols && col_pos + 5 <= d.size(); ++i) {
+        uint8_t flags = p[col_pos];
+        uint32_t nameo = cpk_be32(p + col_pos + 1);
+        col_pos += 5;
+        uint8_t st = flags & 0xF0, t = flags & 0x0F;
+        uint32_t sz = val_sz(t);
+        if (sz == 0) return false;
+        std::string name = cstr(nameo);
+        uint64_t v = 0;
+        if (st == 0x30) { v = read_u64(t, col_pos); col_pos += sz; }
+        else if (st == 0x50) { v = read_u64(t, rpos); rpos += sz; }
+        if (name == "TocOffset") toc_off = v;
+        else if (name == "TocSize") toc_size = v;
+        else if (name == "ContentOffset") content_off = v;
+    }
+    return toc_off != 0 && toc_size >= 0x20;
+}
+
+template <typename ReadFn, typename FontCb>
+bool cpk_parse_toc_and_patch(ReadFn&& rd, uint64_t toc_off, uint64_t toc_size,
+                             std::vector<uint8_t>& out_toc, bool& was_masked,
+                             std::unordered_map<std::string, CpkPatchEntry>* out_map,
+                             uint64_t base_for_map,
+                             const std::unordered_map<std::string, CpkPatchEntry>* patch_map,
+                             uint64_t all_base, size_t& patched_count,
+                             uint64_t& font_sz, FontCb&& ensure_font_cb) {
+    uint8_t h[16];
+    if (rd(toc_off, h, 16) != 16 || std::memcmp(h, "TOC ", 4) != 0) return false;
+    uint64_t utf_sz = cpk_le64(h + 8);
+    if (utf_sz < 0x20 || utf_sz > 64 * 1024 * 1024) return false;
+    out_toc.resize(static_cast<size_t>(utf_sz));
+    if (rd(toc_off + 16, out_toc.data(), utf_sz) != utf_sz) return false;
+
+    was_masked = cpk_xor_utf(out_toc);
+    if (std::memcmp(out_toc.data(), "@UTF", 4) != 0) return false;
+
+    uint8_t* p = out_toc.data();
+    uint32_t rows_off = 8 + cpk_be16(p + 10);
+    uint32_t strings_off = 8 + cpk_be32(p + 12);
+    uint16_t ncols = cpk_be16(p + 24);
+    uint16_t row_len = cpk_be16(p + 26);
+    uint32_t nrows = cpk_be32(p + 28);
+    if (rows_off + uint64_t(nrows) * row_len > out_toc.size()) return false;
+
+    auto cstr = [&](uint32_t o) -> std::string {
+        size_t pos = strings_off + o;
+        if (pos >= out_toc.size()) return {};
+        size_t n = 0;
+        while (pos + n < out_toc.size() && p[pos + n] != 0) ++n;
+        return std::string(reinterpret_cast<const char*>(p + pos), n);
+    };
+    auto val_sz = [](uint8_t t) -> uint32_t {
+        switch (t) {
+            case 0: case 1: return 1;
+            case 2: case 3: return 2;
+            case 4: case 5: case 8: case 10: return 4;
+            case 6: case 7: case 9: case 11: return 8;
+            default: return 0;
+        }
+    };
+
+    struct ColInfo { std::string name; uint8_t st, t; uint32_t rel_off; std::string const_str; };
+    std::vector<ColInfo> cols;
+    size_t col_pos = 0x20;
+    uint32_t row_off = 0;
+    for (uint16_t i = 0; i < ncols && col_pos + 5 <= out_toc.size(); ++i) {
+        uint8_t flags = p[col_pos];
+        uint32_t nameo = cpk_be32(p + col_pos + 1);
+        col_pos += 5;
+        uint8_t st = flags & 0xF0, t = flags & 0x0F;
+        uint32_t sz = val_sz(t);
+        if (sz == 0) return false;
+        ColInfo ci{cstr(nameo), st, t, row_off, ""};
+        if (st == 0x30) {
+            if (t == 0xA) ci.const_str = cstr(cpk_be32(p + col_pos));
+            col_pos += sz;
+        } else if (st == 0x50) {
+            row_off += sz;
+        }
+        cols.push_back(std::move(ci));
+    }
+
+    int c_dir = -1, c_file = -1, c_fs = -1, c_es = -1, c_fo = -1;
+    for (int i = 0; i < int(cols.size()); ++i) {
+        if (cols[i].name == "DirName") c_dir = i;
+        else if (cols[i].name == "FileName") c_file = i;
+        else if (cols[i].name == "FileSize") c_fs = i;
+        else if (cols[i].name == "ExtractSize") c_es = i;
+        else if (cols[i].name == "FileOffset") c_fo = i;
+    }
+    if (c_file < 0 || c_fs < 0 || c_es < 0 || c_fo < 0) return false;
+
+    for (uint32_t r = 0; r < nrows; ++r) {
+        uint8_t* rp = p + rows_off + size_t(r) * row_len;
+        auto get_str = [&](int idx) -> std::string {
+            if (idx < 0) return {};
+            if (cols[idx].st == 0x30) return cols[idx].const_str;
+            if (cols[idx].st == 0x50 && cols[idx].t == 0xA) return cstr(cpk_be32(rp + cols[idx].rel_off));
+            return {};
+        };
+        std::string dir = cpk_lower(get_str(c_dir));
+        std::string fn = cpk_lower(get_str(c_file));
+        std::string key = dir.empty() ? fn : (dir + "/" + fn);
+
+        if (out_map) {
+            if (key.rfind("en/", 0) == 0) key = key.substr(3);
+            else if (key.rfind("patch1/", 0) == 0) key = key.substr(7);
+            if (!cpk_is_safe_text(key) && key != "font/font0.fnt") continue;
+            uint32_t fs_v = (cols[c_fs].st == 0x50) ? cpk_be32(rp + cols[c_fs].rel_off) : 0;
+            uint32_t es_v = (cols[c_es].st == 0x50) ? cpk_be32(rp + cols[c_es].rel_off) : fs_v;
+            uint64_t fo_v = 0;
+            if (cols[c_fo].st == 0x50) {
+                fo_v = (cols[c_fo].t == 6 || cols[c_fo].t == 7) ? cpk_be64(rp + cols[c_fo].rel_off) : cpk_be32(rp + cols[c_fo].rel_off);
+            }
+            (*out_map)[key] = CpkPatchEntry{base_for_map + fo_v, fs_v, es_v};
+        } else if (patch_map) {
+            if (key == "en/font/font0.fnt" &&
+                cols[c_fs].st == 0x50 && cols[c_es].st == 0x50 && cols[c_fo].st == 0x50) {
+                if (font_sz == 0) {
+                    uint32_t orig_fs = cpk_be32(rp + cols[c_fs].rel_off);
+                    uint64_t orig_fo = (cols[c_fo].t == 6 || cols[c_fo].t == 7) ? cpk_be64(rp + cols[c_fo].rel_off) : cpk_be32(rp + cols[c_fo].rel_off);
+                    font_sz = ensure_font_cb(all_base + orig_fo, orig_fs);
+                }
+                if (font_sz > 0) {
+                    uint64_t new_rel = kCpkFontBase - all_base;
+                    cpk_put_be32(rp + cols[c_fs].rel_off, static_cast<uint32_t>(font_sz));
+                    cpk_put_be32(rp + cols[c_es].rel_off, static_cast<uint32_t>(font_sz));
+                    if (cols[c_fo].t == 6 || cols[c_fo].t == 7) cpk_put_be64(rp + cols[c_fo].rel_off, new_rel);
+                    patched_count++;
+                }
+                continue;
+            }
+            if (!cpk_is_safe_text(key)) continue;
+            auto it = patch_map->find(key);
+            if (it == patch_map->end() && key.rfind("en/", 0) == 0) {
+                it = patch_map->find(key.substr(3));
+            }
+            if (it != patch_map->end() && cols[c_fs].st == 0x50 && cols[c_es].st == 0x50 && cols[c_fo].st == 0x50) {
+                uint64_t new_rel = (kCpkVirtualBase + it->second.disk_offset) - all_base;
+                cpk_put_be32(rp + cols[c_fs].rel_off, it->second.file_size);
+                cpk_put_be32(rp + cols[c_es].rel_off, it->second.extract_size);
+                if (cols[c_fo].t == 6 || cols[c_fo].t == 7) cpk_put_be64(rp + cols[c_fo].rel_off, new_rel);
+                patched_count++;
+            }
+        }
+    }
+    return true;
+}
+
+void init_cpk_overlay(const nxi::GameImage::Entry* all_entry) {
+    if (g_cpk_overlay.initialized) return;
+    g_cpk_overlay.initialized = true;
+    fs::path patch_path = mod_file("cpk/patch1.cpk");
+    if (patch_path.empty()) return;
+    FILE* pf = plat::fopen_utf8(utf8(patch_path), "rb");
+    if (!pf) return;
+
+    plat::fseek64(pf, 0, SEEK_END);
+    uint64_t pf_size = uint64_t(plat::ftell64(pf));
+
+    FILE* ff = nullptr;
+    uint64_t ff_size = 0;
+    if (fs::path fp = mod_file("font0_ar.fnt"); !fp.empty()) {
+        ff = plat::fopen_utf8(utf8(fp), "rb");
+        if (ff) {
+            plat::fseek64(ff, 0, SEEK_END);
+            ff_size = uint64_t(plat::ftell64(ff));
+        }
+    }
+
+    auto rd_patch = [&](uint64_t off, void* dst, uint64_t sz) -> uint64_t {
+        return plat::read_at(pf, int64_t(off), dst, sz);
+    };
+    auto rd_all = [&](uint64_t off, void* dst, uint64_t sz) -> uint64_t {
+        return game_image()->read(*all_entry, off, dst, sz);
+    };
+
+    uint64_t p_toc_off = 0, p_toc_sz = 0, p_cont_off = 0;
+    uint64_t a_toc_off = 0, a_toc_sz = 0, a_cont_off = 0;
+    if (!cpk_read_header_info(rd_patch, p_toc_off, p_toc_sz, p_cont_off) ||
+        !cpk_read_header_info(rd_all, a_toc_off, a_toc_sz, a_cont_off)) {
+        std::fclose(pf);
+        if (ff) std::fclose(ff);
+        return;
+    }
+
+    uint64_t p_base = (p_cont_off && p_cont_off < p_toc_off) ? p_cont_off : p_toc_off;
+    uint64_t a_base = (a_cont_off && a_cont_off < a_toc_off) ? a_cont_off : a_toc_off;
+
+    std::vector<uint8_t> tmp_toc;
+    bool dummy_mask = false;
+    size_t dummy_cnt = 0;
+    uint64_t dummy_fsz = 0;
+    auto noop_cb = [](uint64_t, uint32_t) -> uint64_t { return 0; };
+    std::unordered_map<std::string, CpkPatchEntry> patch_map;
+    if (!cpk_parse_toc_and_patch(rd_patch, p_toc_off, p_toc_sz, tmp_toc, dummy_mask, &patch_map, p_base, nullptr, 0, dummy_cnt, dummy_fsz, noop_cb)) {
+        std::fclose(pf);
+        if (ff) std::fclose(ff);
+        return;
+    }
+
+    auto ensure_font = [&](uint64_t sw_off, uint32_t sw_sz) -> uint64_t {
+        auto it = patch_map.find("font/font0.fnt");
+        if (it == patch_map.end() || sw_sz == 0 || sw_sz > 16u * 1024u * 1024u) return 0;
+        std::vector<uint8_t> sw_raw(static_cast<size_t>(sw_sz));
+        std::vector<uint8_t> pc_raw(static_cast<size_t>(it->second.file_size));
+        if (rd_all(sw_off, sw_raw.data(), sw_sz) != sw_sz) return 0;
+        if (rd_patch(it->second.disk_offset, pc_raw.data(), it->second.file_size) != it->second.file_size) return 0;
+        std::vector<uint8_t> out_fnt;
+        if (!cpk_build_sw_font(pc_raw, sw_raw, out_fnt)) return 0;
+        fs::path out_path = patch_path.parent_path().parent_path() / "FONT0_AR.FNT";
+        if (FILE* wf = plat::fopen_utf8(utf8(out_path), "wb")) {
+            std::fwrite(out_fnt.data(), 1, out_fnt.size(), wf);
+            std::fclose(wf);
+            ff = plat::fopen_utf8(utf8(out_path), "rb");
+            if (ff) {
+                log("fs: auto-converted FONT0_AR.FNT (%zu bytes)", out_fnt.size());
+                return out_fnt.size();
+            }
+        }
+        return 0;
+    };
+
+    bool all_masked = false;
+    size_t patched_cnt = 0;
+    if (!cpk_parse_toc_and_patch(rd_all, a_toc_off, a_toc_sz, g_cpk_overlay.patched_toc, all_masked, nullptr, 0, &patch_map, a_base, patched_cnt, ff_size, ensure_font) ||
+        patched_cnt == 0) {
+        g_cpk_overlay.patched_toc.clear();
+        std::fclose(pf);
+        if (ff) std::fclose(ff);
+        return;
+    }
+
+    if (all_masked) {
+        uint32_t m = 0x655F;
+        for (uint8_t& b : g_cpk_overlay.patched_toc) { b ^= uint8_t(m); m = (m * 0x4115u) & 0xFFFFFFFFu; }
+    }
+
+    g_cpk_overlay.patch_fp = pf;
+    g_cpk_overlay.patch_file_size = pf_size;
+    g_cpk_overlay.font_fp = ff;
+    g_cpk_overlay.font_file_size = ff_size;
+    g_cpk_overlay.toc_utf_off = a_toc_off + 16;
+    g_cpk_overlay.active = true;
+    log("fs: CPK overlay active: patched %zu / %zu files (font_ar=%llu)",
+        patched_cnt, patch_map.size(), (unsigned long long)ff_size);
+}
+
 void OpenFile(CPU& c) {  // (FileHandle* out, path, int mode: 1 read, 2 write, 4 append)
     std::lock_guard lk(g_fs);
     std::string guest = cstr(c.x[1]);
@@ -510,7 +1087,12 @@ void OpenFile(CPU& c) {  // (FileHandle* out, path, int mode: 1 read, 2 write, 4
             return;
         }
         uint64_t h = g_next++;
-        g_files[h] = std::make_shared<File>(e, guest);
+        auto fobj = std::make_shared<File>(e, guest);
+        if (cpk_lower(rel) == "cpk/all_useu.cpk") {
+            init_cpk_overlay(e);
+            if (g_cpk_overlay.active) fobj->is_all_useu = true;
+        }
+        g_files[h] = std::move(fobj);
         st<uint64_t>(c.x[0], h);
         note_open("OpenFile", guest, "ok (game file)");
         if (trace_fs()) log("fs: OpenFile(%s, %d) -> %llu (game file)", guest.c_str(), mode, (unsigned long long)h);
@@ -562,7 +1144,11 @@ void GetFileSize(CPU& c) {  // (s64* out, FileHandle)
         return;
     }
     if (file->entry) {
-        st<int64_t>(c.x[0], int64_t(file->entry->size));
+        uint64_t sz = file->entry->size;
+        if (file->is_all_useu && g_cpk_overlay.active) {
+            sz = std::max<uint64_t>(sz, kCpkFontBase + g_cpk_overlay.font_file_size + 0x100000ULL);
+        }
+        st<int64_t>(c.x[0], int64_t(sz));
         c.x[0] = kOk;
         return;
     }
@@ -585,6 +1171,26 @@ uint64_t read_at(const File& file, int64_t off, uint64_t buf, uint64_t size) {
         return n;
     }
     uint64_t t0 = plat::monotonic_ns();
+    if (file.is_all_useu && g_cpk_overlay.active && off >= 0) {
+        uint64_t uoff = uint64_t(off);
+        if (uoff >= kCpkFontBase && g_cpk_overlay.font_fp) {
+            return plat::read_at(g_cpk_overlay.font_fp, int64_t(uoff - kCpkFontBase), reinterpret_cast<void*>(buf), size);
+        }
+        if (uoff >= kCpkVirtualBase) {
+            return plat::read_at(g_cpk_overlay.patch_fp, int64_t(uoff - kCpkVirtualBase), reinterpret_cast<void*>(buf), size);
+        }
+        uint64_t n = game_image()->read(*file.entry, uoff, reinterpret_cast<void*>(buf), size);
+        uint64_t t_beg = g_cpk_overlay.toc_utf_off;
+        uint64_t t_end = t_beg + g_cpk_overlay.patched_toc.size();
+        if (uoff < t_end && uoff + n > t_beg) {
+            uint64_t ov_beg = std::max<uint64_t>(uoff, t_beg);
+            uint64_t ov_end = std::min<uint64_t>(uoff + n, t_end);
+            std::memcpy(reinterpret_cast<uint8_t*>(buf) + (ov_beg - uoff),
+                        g_cpk_overlay.patched_toc.data() + (ov_beg - t_beg),
+                        size_t(ov_end - ov_beg));
+        }
+        return n;
+    }
     uint64_t n = file.entry ? game_image()->read(*file.entry, uint64_t(off), reinterpret_cast<void*>(buf), size)
                             : plat::read_at(file.f, off, reinterpret_cast<void*>(buf), size);
     uint64_t ms = (plat::monotonic_ns() - t0) / 1'000'000;
