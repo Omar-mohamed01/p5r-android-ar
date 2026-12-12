@@ -998,15 +998,45 @@ public class Launcher extends Activity {
 
     void importCpk(Uri uri) {
         try {
-            File cpkDir = new File(dataDir(), "mods" + File.separator + "translation" + File.separator + "romfs" + File.separator + "CPK");
+            String picked = displayName(uri);
+            File transDir = new File(dataDir(), "mods" + File.separator + "translation" + File.separator + "romfs");
+            File cpkDir = new File(transDir, "CPK");
             if (!cpkDir.exists()) cpkDir.mkdirs();
-            File dest = new File(cpkDir, "PATCH1.CPK");
-            try (InputStream in = getContentResolver().openInputStream(uri);
-                 OutputStream out = new FileOutputStream(dest)) {
-                if (in == null) throw new java.io.IOException("Cannot open selected file");
-                byte[] buf = new byte[65536];
-                int n;
-                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            File exefsDir = new File(dataDir(), "mods" + File.separator + "exefs_patches" + File.separator + "translation");
+            File oldFont = new File(transDir, "FONT0_AR.FNT");
+            if (oldFont.exists()) oldFont.delete();
+            File[] oldIps = exefsDir.listFiles();
+            if (oldIps != null) for (File f : oldIps) f.delete();
+
+            if (picked.toLowerCase(Locale.ROOT).endsWith(".zip")) {
+                boolean gotCpk = false;
+                try (InputStream raw = getContentResolver().openInputStream(uri)) {
+                    if (raw == null) throw new java.io.IOException("Cannot open selected file");
+                    try (java.util.zip.ZipInputStream zin = new java.util.zip.ZipInputStream(raw)) {
+                        java.util.zip.ZipEntry e;
+                        while ((e = zin.getNextEntry()) != null) {
+                            if (e.isDirectory()) continue;
+                            String base = new File(e.getName()).getName();
+                            String low = base.toLowerCase(Locale.ROOT);
+                            if (low.endsWith(".cpk")) {
+                                copy(zin, new File(cpkDir, "PATCH1.CPK"));
+                                gotCpk = true;
+                            } else if (low.endsWith(".ips")) {
+                                if (!exefsDir.exists()) exefsDir.mkdirs();
+                                copy(zin, new File(exefsDir, base));
+                            } else if (low.equals("font0_ar.fnt")) {
+                                copy(zin, new File(transDir, "FONT0_AR.FNT"));
+                            }
+                        }
+                    }
+                }
+                if (!gotCpk) throw new java.io.IOException("No .cpk file found inside zip");
+            } else {
+                File dest = new File(cpkDir, "PATCH1.CPK");
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    if (in == null) throw new java.io.IOException("Cannot open selected file");
+                    copy(in, dest);
+                }
             }
             Toast.makeText(this, t("Traducción instalada en mods/translation/ (PATCH1.CPK)",
                     "Translation installed to mods/translation/ (as PATCH1.CPK)"), Toast.LENGTH_LONG).show();
