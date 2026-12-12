@@ -2,6 +2,8 @@
 // nn::init::Start(main thread handle, main module base, init, fini) like rtld's _start.
 // The platform's entry point (platform_win.cpp / platform_android.cpp) calls nx::boot().
 #include <algorithm>
+#include <cctype>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -240,6 +242,100 @@ void boot() {
             fatal("exefs/main is build %s, not %s: this port is made for Persona 5 Royal 1.0.0 (US, EU, JP, or Asia). Set NX_ALLOW_ANY_BUILD=1 to override.",
                   have.c_str(), want);
         }
+    }
+
+
+    // Apply IPS / IPS32 patches for main (atmosphere/exefs_patches or mods/exefs_patches)
+    {
+        std::string build_hex;
+        for (uint8_t b : nso[0]->build_id) {
+            char hex[3];
+            std::snprintf(hex, sizeof hex, "%02X", b);
+            build_hex += hex;
+        }
+        auto upper = [](std::string s) {
+            for (char& c : s) c = char(std::toupper(static_cast<unsigned char>(c)));
+            return s;
+        };
+        auto apply_ips = [&](const fs::path& ips_path) {
+            FILE* f = plat::fopen_utf8(ips_path.string(), "rb");
+            if (!f) return;
+            std::fseek(f, 0, SEEK_END);
+            long sz = std::ftell(f);
+            std::fseek(f, 0, SEEK_SET);
+            if (sz < 8) { std::fclose(f); return; }
+            std::vector<uint8_t> buf(size_t(sz));
+            if (std::fread(buf.data(), 1, buf.size(), f) != buf.size()) { std::fclose(f); return; }
+            std::fclose(f);
+
+            bool is32 = (std::memcmp(buf.data(), "IPS32", 5) == 0);
+            bool is24 = (std::memcmp(buf.data(), "PATCH", 5) == 0);
+            if (!is32 && !is24) return;
+
+            size_t pos = 5, applied = 0, skipped = 0;
+            auto& img = nso[0]->image;
+            while (pos < buf.size()) {
+                if (is32 && pos + 4 <= buf.size() && std::memcmp(buf.data() + pos, "EEOF", 4) == 0) break;
+                if (is24 && pos + 3 <= buf.size() && std::memcmp(buf.data() + pos, "EOF", 3) == 0) break;
+
+                uint32_t off = 0;
+                if (is32) {
+                    if (pos + 6 > buf.size()) break;
+                    off = (uint32_t(buf[pos]) << 24) | (uint32_t(buf[pos+1]) << 16) |
+                          (uint32_t(buf[pos+2]) << 8) | buf[pos+3];
+                    pos += 4;
+                } else {
+                    if (pos + 5 > buf.size()) break;
+                    off = (uint32_t(buf[pos]) << 16) | (uint32_t(buf[pos+1]) << 8) | buf[pos+2];
+                    pos += 3;
+                }
+                uint16_t len = (uint16_t(buf[pos]) << 8) | buf[pos+1];
+                pos += 2;
+
+                uint64_t mem_off = (off >= 0x100) ? (off - 0x100) : UINT64_MAX;
+                if (len == 0) {
+                    if (pos + 3 > buf.size()) break;
+                    uint16_t rle_len = (uint16_t(buf[pos]) << 8) | buf[pos+1];
+                    uint8_t val = buf[pos+2];
+                    pos += 3;
+                    if (mem_off != UINT64_MAX && mem_off + rle_len <= img.size()) {
+                        std::memset(img.data() + mem_off, val, rle_len);
+                        applied++;
+                    } else skipped++;
+                } else {
+                    if (pos + len > buf.size()) break;
+                    if (mem_off != UINT64_MAX && mem_off + len <= img.size()) {
+                        std::memcpy(img.data() + mem_off, buf.data() + pos, len);
+                        applied++;
+                    } else skipped++;
+                    pos += len;
+                }
+            }
+            log("nce: applied IPS patch %s (%zu records, %zu skipped)",
+                ips_path.filename().string().c_str(), applied, skipped);
+        };
+
+        auto scan_ips_dir = [&](const fs::path& dir) {
+            std::error_code ec;
+            if (!fs::is_directory(dir, ec)) return;
+            for (auto& mod : fs::directory_iterator(dir, ec)) {
+                if (!mod.is_directory(ec)) continue;
+                std::string mname = mod.path().filename().string();
+                if (mname.empty() || mname[0] == '.' || mname[0] == '_') continue;
+                for (auto& f : fs::directory_iterator(mod.path(), ec)) {
+                    if (!f.is_regular_file(ec)) continue;
+                    if (upper(f.path().extension().string()) != ".IPS") continue;
+                    std::string stem = upper(f.path().stem().string());
+                    if (stem.size() >= 16 && build_hex.rfind(stem, 0) == 0) {
+                        apply_ips(f.path());
+                    }
+                }
+            }
+        };
+
+        fs::path dr = fs::u8path(plat::data_root());
+        scan_ips_dir(dr / "atmosphere" / "exefs_patches");
+        scan_ips_dir(dr / "mods" / "exefs_patches");
     }
 
     g_main = &nso[0]->info, g_sdk = &nso[1]->info;

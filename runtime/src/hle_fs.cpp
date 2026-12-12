@@ -521,6 +521,17 @@ bool cpk_is_safe_text(const std::string& k) {
     return ends_with(".bmd") || ends_with(".bf") || ends_with(".pak") || ends_with(".pac") || ends_with(".msg");
 }
 
+bool cpk_is_switch_asset(const std::string& k) {
+    if (cpk_is_safe_text(k)) return true;
+    auto ends_with = [&](const char* suf) {
+        size_t n = std::strlen(suf);
+        return k.size() >= n && k.compare(k.size() - n, n, suf) == 0;
+    };
+    return ends_with(".tbl") || ends_with(".ftd") || ends_with(".dat") || ends_with(".bin") ||
+           ends_with(".dds") || ends_with(".fnt") || ends_with(".gmd") || ends_with(".plg") ||
+           ends_with(".spd") || ends_with(".usm");
+}
+
 std::vector<uint8_t> cpk_crilayla(const std::vector<uint8_t>& src) {
     if (src.size() < 0x10 || std::memcmp(src.data(), "CRILAYLA", 8) != 0) return src;
     uint32_t usize = cpk_le32(src.data() + 8);
@@ -823,7 +834,8 @@ bool cpk_parse_toc_and_patch(ReadFn&& rd, uint64_t toc_off, uint64_t toc_size,
                              uint64_t base_for_map,
                              const std::unordered_map<std::string, CpkPatchEntry>* patch_map,
                              uint64_t all_base, size_t& patched_count,
-                             uint64_t& font_sz, FontCb&& ensure_font_cb) {
+                             uint64_t& font_sz, FontCb&& ensure_font_cb,
+                             bool is_switch_patch = false) {
     uint8_t h[16];
     if (rd(toc_off, h, 16) != 16 || std::memcmp(h, "TOC ", 4) != 0) return false;
     uint64_t utf_sz = cpk_le64(h + 8);
@@ -905,7 +917,7 @@ bool cpk_parse_toc_and_patch(ReadFn&& rd, uint64_t toc_off, uint64_t toc_size,
         if (out_map) {
             if (key.rfind("en/", 0) == 0) key = key.substr(3);
             else if (key.rfind("patch1/", 0) == 0) key = key.substr(7);
-            if (!cpk_is_safe_text(key) && key != "font/font0.fnt") continue;
+            if (!cpk_is_switch_asset(key)) continue;
             uint32_t fs_v = (cols[c_fs].st == 0x50) ? cpk_be32(rp + cols[c_fs].rel_off) : 0;
             uint32_t es_v = (cols[c_es].st == 0x50) ? cpk_be32(rp + cols[c_es].rel_off) : fs_v;
             uint64_t fo_v = 0;
@@ -927,10 +939,10 @@ bool cpk_parse_toc_and_patch(ReadFn&& rd, uint64_t toc_off, uint64_t toc_size,
                     cpk_put_be32(rp + cols[c_es].rel_off, static_cast<uint32_t>(font_sz));
                     if (cols[c_fo].t == 6 || cols[c_fo].t == 7) cpk_put_be64(rp + cols[c_fo].rel_off, new_rel);
                     patched_count++;
+                    continue;
                 }
-                continue;
             }
-            if (!cpk_is_safe_text(key)) continue;
+            if (!(is_switch_patch ? cpk_is_switch_asset(key) : cpk_is_safe_text(key))) continue;
             auto it = patch_map->find(key);
             if (it == patch_map->end() && key.rfind("en/", 0) == 0) {
                 it = patch_map->find(key.substr(3));
@@ -999,7 +1011,24 @@ void init_cpk_overlay(const nxi::GameImage::Entry* all_entry) {
         return;
     }
 
+    bool is_switch_patch = false;
+    if (auto it = patch_map.find("font/font0.fnt"); it != patch_map.end() && it->second.file_size > 0 && it->second.file_size <= 16u * 1024u * 1024u) {
+        std::vector<uint8_t> raw(static_cast<size_t>(it->second.file_size));
+        if (rd_patch(it->second.disk_offset, raw.data(), it->second.file_size) == it->second.file_size) {
+            std::vector<uint8_t> fnt = cpk_crilayla(raw);
+            if (fnt.size() >= 0x12 && cpk_le16(fnt.data() + 0x10) <= 48) {
+                is_switch_patch = true;
+            }
+        }
+    }
+    if (is_switch_patch && ff) {
+        std::fclose(ff);
+        ff = nullptr;
+        ff_size = 0;
+    }
+
     auto ensure_font = [&](uint64_t sw_off, uint32_t sw_sz) -> uint64_t {
+        if (is_switch_patch) return 0;
         auto it = patch_map.find("font/font0.fnt");
         if (it == patch_map.end() || sw_sz == 0 || sw_sz > 16u * 1024u * 1024u) return 0;
         std::vector<uint8_t> sw_raw(static_cast<size_t>(sw_sz));
@@ -1023,7 +1052,7 @@ void init_cpk_overlay(const nxi::GameImage::Entry* all_entry) {
 
     bool all_masked = false;
     size_t patched_cnt = 0;
-    if (!cpk_parse_toc_and_patch(rd_all, a_toc_off, a_toc_sz, g_cpk_overlay.patched_toc, all_masked, nullptr, 0, &patch_map, a_base, patched_cnt, ff_size, ensure_font) ||
+    if (!cpk_parse_toc_and_patch(rd_all, a_toc_off, a_toc_sz, g_cpk_overlay.patched_toc, all_masked, nullptr, 0, &patch_map, a_base, patched_cnt, ff_size, ensure_font, is_switch_patch) ||
         patched_cnt == 0) {
         g_cpk_overlay.patched_toc.clear();
         std::fclose(pf);
