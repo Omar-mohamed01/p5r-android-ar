@@ -264,7 +264,7 @@ void boot() {
             long sz = std::ftell(f);
             std::fseek(f, 0, SEEK_SET);
             if (sz < 8) { std::fclose(f); return; }
-            std::vector<uint8_t> buf(size_t(sz));
+            std::vector<uint8_t> buf(static_cast<size_t>(sz));
             if (std::fread(buf.data(), 1, buf.size(), f) != buf.size()) { std::fclose(f); return; }
             std::fclose(f);
 
